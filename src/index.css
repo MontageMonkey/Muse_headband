@@ -1,0 +1,25 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Slow pulsating glow for the brain logo (oxygenation-reactive). */
+@keyframes brain-logo-pulse {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 0.9;
+  }
+  50% {
+    transform: scale(1.08);
+    opacity: 1;
+  }
+}
+
+.brain-logo-pulse {
+  animation: brain-logo-pulse 3s ease-in-out infinite;
+}
+
+.brain-logo-glow {
+  animation: brain-logo-pulse 3s ease-in-out infinite;
+  filter: blur(6px);
+}
