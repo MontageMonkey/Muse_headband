@@ -170,11 +170,122 @@ export function MultiTraceChart({
   return <canvas ref={canvasRef} className={className} style={{ display: 'block', width: '100%', height: '100%' }} />;
 }
 
-interface MotionChartProps {
-  buffer: MotionBufferLike | null;
+interface GroupedTraceChartProps {
+  buffer: SampleBufferLike | null;
+  // channel indices within the buffer, drawn together on one shared scale
+  channels: Array<{ channel: number; color: string; label: string }>;
   windowSeconds: number;
   paused: boolean;
   className?: string;
+}
+
+// One chart, several traces sharing a single scale, so relative amplitudes between
+// channels stay honest (unlike one-lane-per-trace charts). Used per optics group.
+export function GroupedTraceChart({ buffer, channels, windowSeconds, paused, className }: GroupedTraceChartProps) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const bufferRef = useRef(buffer);
+  bufferRef.current = buffer;
+  const channelsRef = useRef(channels);
+  channelsRef.current = channels;
+  const pausedRef = useRef(paused);
+  pausedRef.current = paused;
+
+  useEffect(() => {
+    let raf = 0;
+    const draw = () => {
+      raf = requestAnimationFrame(draw);
+      const canvas = canvasRef.current;
+      if (!canvas || pausedRef.current) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      const dpr = window.devicePixelRatio || 1;
+      const width = canvas.clientWidth;
+      const height = canvas.clientHeight;
+      if (canvas.width !== width * dpr || canvas.height !== height * dpr) {
+        canvas.width = width * dpr;
+        canvas.height = height * dpr;
+      }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      const buf = bufferRef.current;
+      const chans = channelsRef.current;
+      ctx.fillStyle = '#0b1220';
+      ctx.fillRect(0, 0, width, height);
+
+      if (!buf || buf.length === 0) {
+        ctx.fillStyle = '#64748b';
+        ctx.font = '12px ui-monospace, monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText('waiting for data…', width / 2, height / 2);
+        return;
+      }
+
+      const newest = buf.newestTime();
+      const tFrom = newest - windowSeconds;
+      const margin = { left: 8, right: 8, top: 8, bottom: 8 };
+      const plotW = width - margin.left - margin.right;
+      const plotH = height - margin.top - margin.bottom;
+      const mid = margin.top + plotH / 2;
+
+      // shared scale across all channels in this group
+      let halfRange = 1e-6;
+      for (const c of chans) {
+        const { min, max } = buf.minMaxInWindow(tFrom, c.channel);
+        halfRange = Math.max(halfRange, Math.abs(min), Math.abs(max));
+      }
+      halfRange = halfRange * 1.15;
+      if (!isFinite(halfRange) || halfRange <= 0) halfRange = 1;
+
+      const toXY = (t: number, v: number): [number, number] => {
+        const x = margin.left + ((t - tFrom) / windowSeconds) * plotW;
+        const y = mid - (v / halfRange) * (plotH / 2 - 6);
+        return [x, y];
+      };
+
+      ctx.strokeStyle = 'rgba(148,163,184,0.2)';
+      ctx.beginPath();
+      ctx.moveTo(margin.left, mid);
+      ctx.lineTo(width - margin.right, mid);
+      ctx.stroke();
+
+      for (const c of chans) {
+        ctx.strokeStyle = c.color;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        let started = false;
+        let lastX = -1;
+        buf.forEachInWindow(tFrom, (t, row) => {
+          const [x, y] = toXY(t, row[c.channel]);
+          if (!started || x - lastX > 0.75) {
+            if (!started) {
+              ctx.moveTo(x, y);
+              started = true;
+            } else {
+              ctx.lineTo(x, y);
+            }
+            lastX = x;
+          }
+        });
+        ctx.stroke();
+      }
+
+      // legend
+      ctx.font = '600 10px ui-monospace, monospace';
+      ctx.textAlign = 'left';
+      let lx = margin.left + 4;
+      for (const c of chans) {
+        ctx.fillStyle = c.color;
+        ctx.fillText(c.label, lx, margin.top + 11);
+        lx += ctx.measureText(c.label).width + 10;
+      }
+    };
+
+    raf = requestAnimationFrame(draw);
+    return () => cancelAnimationFrame(raf);
+  }, [windowSeconds]);
+
+  return <canvas ref={canvasRef} className={className} style={{ display: 'block', width: '100%', height: '100%' }} />;
 }
 
 export interface MotionBufferLike {
@@ -183,6 +294,13 @@ export interface MotionBufferLike {
   forEachInWindow: (tFrom: number, cb: (t: number, index: number) => void) => void;
   accelAt: (index: number, axis: number) => number;
   gyroAt: (index: number, axis: number) => number;
+}
+
+interface MotionChartProps {
+  buffer: MotionBufferLike | null;
+  windowSeconds: number;
+  paused: boolean;
+  className?: string;
 }
 
 const AXIS_COLORS = ['#38bdf8', '#4ade80', '#fbbf24'];
@@ -251,7 +369,7 @@ export function MotionChart({ buffer, windowSeconds, paused, className }: Motion
         ctx.lineWidth = 1.5;
         ctx.beginPath();
         let started = false;
-        buf.forEachInWindow(tFrom, (t, index) => {
+        buf.forEachInWindow(tFrom, (t: number, index: number) => {
           const [x, y] = toXY(t, buf.accelAt(index, axis), buf.gyroAt(index, axis));
           if (!started) {
             ctx.moveTo(x, y);

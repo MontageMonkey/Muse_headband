@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { MuseClient } from '@/lib/muse/museClient';
-import { MotionBuffer, SampleBuffer, StatsTracker } from '@/lib/muse/buffers';
+import { MotionBuffer, CorrectedOpticsBuffer, SampleBuffer, StatsTracker } from '@/lib/muse/buffers';
 import {
   OxygenationTracker,
   computeBandPowers,
@@ -17,6 +17,7 @@ import {
 } from '@/lib/muse/signalQuality';
 import { FocusWave } from '@/lib/muse/focusWave';
 import { OxygenationColorTracker } from '@/lib/muse/oxygenationColor';
+import { SessionRecorder, type StreamKind } from '@/lib/muse/sessionRecorder';
 import type {
   BandPowers,
   BreathingMetrics,
@@ -87,6 +88,11 @@ function buildWindowExtractor(
 
 export interface UseMuseResult {
   state: ConnectionState;
+  recorder: SessionRecorder;
+  recorderCounts: Record<StreamKind, number>;
+  recorderActive: boolean;
+  startRecording: () => void;
+  stopRecording: () => void;
   error: string | null;
   deviceName: string;
   battery: number | null;
@@ -96,6 +102,7 @@ export interface UseMuseResult {
   waveHistory: Array<{ t: number; value: number }>;
   eegBuffer: SampleBuffer | null;
   opticsBuffer: SampleBuffer | null;
+  correctedOpticsBuffer: SampleBuffer | null;
   motionBuffer: MotionBuffer | null;
   batteryHistory: BatteryReading[];
   displayPaused: boolean;
@@ -144,10 +151,15 @@ export function useMuse(): UseMuseResult {
   const [displayPaused, setDisplayPaused] = useState(false);
   const [preset, setPreset] = useState<PresetId>('p1041');
 
+  const [recorderCounts, setRecorderCounts] = useState<Record<StreamKind, number>>({ eeg: 0, optics: 0, motion: 0 });
+  const [recorderActive, setRecorderActive] = useState(false);
+
   const clientRef = useRef<MuseClient | null>(null);
+  const recorderRef = useRef<SessionRecorder>(new SessionRecorder());
   const eegBufferRef = useRef<SampleBuffer | null>(null);
   const refBufferRef = useRef<SampleBuffer | null>(null);
   const opticsBufferRef = useRef<SampleBuffer | null>(null);
+  const correctedOpticsBufferRef = useRef<CorrectedOpticsBuffer | null>(null);
   const motionBufferRef = useRef<MotionBuffer | null>(null);
   const statsRef = useRef<StatsTracker>(new StatsTracker());
   const lastEegRef = useRef(0);
@@ -337,12 +349,15 @@ export function useMuse(): UseMuseResult {
 
   const handleEeg = useCallback((sample: EegSample) => {
     eegBufferRef.current?.push(sample);
+    recorderRef.current.recordEeg(sample);
     statsRef.current.noteEeg();
     lastEegRef.current = Date.now();
   }, []);
 
   const handleOptics = useCallback((sample: OpticsSample) => {
     opticsBufferRef.current?.push(sample);
+    correctedOpticsBufferRef.current?.push(sample);
+    recorderRef.current.recordOptics(sample);
     statsRef.current.noteOptics();
     lastOpticsRef.current = Date.now();
   }, []);
@@ -353,6 +368,7 @@ export function useMuse(): UseMuseResult {
 
   const handleMotion = useCallback((sample: MotionSample) => {
     motionBufferRef.current?.push(sample);
+    recorderRef.current.recordMotion(sample);
     statsRef.current.noteMotion();
     lastMotionRef.current = Date.now();
   }, []);
@@ -398,6 +414,7 @@ export function useMuse(): UseMuseResult {
       eegBufferRef.current = new SampleBuffer(8, 256 * 12);
       refBufferRef.current = new SampleBuffer(2, 32 * 12);
       opticsBufferRef.current = new SampleBuffer(16, 64 * 12);
+      correctedOpticsBufferRef.current = new CorrectedOpticsBuffer(64 * 12);
       motionBufferRef.current = new MotionBuffer(52 * 12);
       statsRef.current = new StatsTracker();
       oxygenationTrackerRef.current.reset();
@@ -425,6 +442,9 @@ export function useMuse(): UseMuseResult {
       lastEegRef.current = 0;
       lastOpticsRef.current = 0;
       lastMotionRef.current = 0;
+      recorderRef.current.clear();
+      setRecorderActive(false);
+      setRecorderCounts({ eeg: 0, optics: 0, motion: 0 });
       setState('connected');
     } catch (e) {
       clientRef.current = null;
@@ -439,6 +459,9 @@ export function useMuse(): UseMuseResult {
     try {
       setError(null);
       await client.startStream();
+      // Recording follows the stream: a session is whatever arrives while streaming.
+      recorderRef.current.start();
+      setRecorderActive(true);
       ensureStatsTick();
       if (metricsTickRef.current === null) {
         metricsTickRef.current = window.setInterval(() => runMetricsTick(), 1000);
@@ -459,6 +482,9 @@ export function useMuse(): UseMuseResult {
     } catch {
       // stop is best effort
     }
+    recorderRef.current.stop();
+    setRecorderActive(false);
+    setRecorderCounts(recorderRef.current.counts());
     clearStatsTick();
     clearMetricsTick();
     setState('connected');
@@ -495,15 +521,39 @@ export function useMuse(): UseMuseResult {
   useEffect(() => clearStatsTick, [clearStatsTick]);
   useEffect(() => clearMetricsTick, [clearMetricsTick]);
 
+  const startRecording = useCallback(() => {
+    recorderRef.current.start();
+    setRecorderActive(true);
+  }, []);
+
+  const stopRecording = useCallback(() => {
+    recorderRef.current.stop();
+    setRecorderActive(false);
+    setRecorderCounts(recorderRef.current.counts());
+  }, []);
+
+  // Keep the visible sample counts fresh at ~1 Hz while recording.
+  useEffect(() => {
+    if (!recorderActive) return;
+    const id = window.setInterval(() => setRecorderCounts(recorderRef.current.counts()), 1000);
+    return () => window.clearInterval(id);
+  }, [recorderActive]);
+
   return {
     state,
     error,
     deviceName,
     battery,
     stats,
+    recorder: recorderRef.current,
+    recorderCounts,
+    recorderActive,
+    startRecording,
+    stopRecording,
     calibration,
     eegBuffer: eegBufferRef.current,
     opticsBuffer: opticsBufferRef.current,
+    correctedOpticsBuffer: correctedOpticsBufferRef.current?.buffer ?? null,
     motionBuffer: motionBufferRef.current,
     batteryHistory,
     metrics,

@@ -1,4 +1,5 @@
-import type { MotionSample, SensorCounts } from './types';
+import type { MotionSample, OpticsSample, SensorCounts } from './types';
+import { OPTICS_GROUPS_16 } from './types';
 
 // Fixed-capacity ring buffers of recent samples, written at sensor rates
 // (EEG 256 Hz, optics 64 Hz, motion 52 Hz) and read by canvas charts on rAF.
@@ -73,6 +74,34 @@ export class SampleBuffer {
       if (v > max) max = v;
     }
     return { min, max };
+  }
+}
+
+// Derived 16-channel view of the optics stream: each wavelength channel has its
+// group's ambient channel subtracted, then divided by OPTICS_DISPLAY_GAIN. Because the
+// on-screen charts auto-scale each group to fill its panel, storing (signal-ambient)/GAIN
+// makes the drawn traces G times taller than raw signal variations — i.e. the requested
+// 10x vertical magnification. Ambient channels are kept unsubtracted (also /GAIN) as a
+// reference. Raw recorded/exported data is untouched; this is display-only.
+export const OPTICS_DISPLAY_GAIN = 10;
+
+export class CorrectedOpticsBuffer {
+  readonly buffer: SampleBuffer;
+
+  constructor(capacity = 4096) {
+    this.buffer = new SampleBuffer(16, capacity);
+  }
+
+  push(sample: OpticsSample): void {
+    const out = new Array<number>(16);
+    for (let c = 0; c < 16; c++) out[c] = (sample.channels[c] ?? 0) / OPTICS_DISPLAY_GAIN;
+    for (const g of OPTICS_GROUPS_16) {
+      const amb = sample.channels[g.ambient] ?? 0;
+      for (const idx of [g.red, g.nm730, g.nm850]) {
+        out[idx] = ((sample.channels[idx] ?? 0) - amb) / OPTICS_DISPLAY_GAIN;
+      }
+    }
+    this.buffer.push({ t: sample.t, channels: out });
   }
 }
 

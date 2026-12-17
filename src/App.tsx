@@ -5,6 +5,7 @@ import {
   BatteryLow,
   BatteryMedium,
   CheckCircle2,
+  Download,
   Pause,
   Play,
   Radio,
@@ -12,7 +13,7 @@ import {
   TriangleAlert,
   XCircle,
 } from 'lucide-react';
-import { MotionChart, MultiTraceChart } from '@/components/Charts';
+import { GroupedTraceChart, MotionChart, MultiTraceChart } from '@/components/Charts';
 import {
   BandPowerBars,
   FocusTrendChart,
@@ -23,10 +24,19 @@ import {
 import { useMuse } from '@/hooks/useMuse';
 import { BrainLogo, ConnectButton } from '@/components/Brand';
 import { EASE_IN_SECONDS, MIN_SEGMENT_SECONDS } from '@/lib/muse/focusWave';
-import { EEG_CHANNEL_LABELS_8, OPTICS_CHANNEL_LABELS_16, PRESETS, type PresetId } from '@/lib/muse/types';
+import { downloadCsv, timestampTag, type StreamKind } from '@/lib/muse/sessionRecorder';
+import { OPTICS_DISPLAY_GAIN } from '@/lib/muse/buffers';
+import {
+  EEG_CHANNEL_LABELS_8,
+  OPTICS_GROUPS_16,
+  PRESETS,
+  type PresetId,
+} from '@/lib/muse/types';
 
 const EEG_COLORS = ['#38bdf8', '#4ade80', '#fbbf24', '#f472b6', '#a78bfa', '#fb923c', '#34d399', '#f87171'];
-const OPTICS_COLORS = ['#f87171', '#fb923c', '#fbbf24', '#a3e635', '#4ade80', '#2dd4bf', '#38bdf8', '#818cf8', '#c084fc', '#f472b6', '#fb7185', '#fdba74', '#fde047', '#bef264', '#6ee7b7', '#7dd3fc'];
+// Per-group trace colors: red 660, 730, 850, ambient reference.
+const GROUP_TRACE_COLORS = { red: '#f87171', nm730: '#38bdf8', nm850: '#4ade80', ambient: '#64748b' };
+const STREAM_LABELS: Record<StreamKind, string> = { eeg: 'EEG', optics: 'Optical', motion: 'Motion' };
 
 function BatteryIcon({ percent }: { percent: number | null }) {
   if (percent === null) return <BatteryFull className="h-4 w-4 text-slate-500" />;
@@ -89,6 +99,80 @@ function QualityDot({
   );
 }
 
+function RawDataExport({
+  recorder,
+  counts,
+  connected,
+  streaming,
+}: {
+  recorder: import('@/lib/muse/sessionRecorder').SessionRecorder;
+  counts: Record<StreamKind, number>;
+  connected: boolean;
+  streaming: boolean;
+}) {
+  const [selected, setSelected] = useState<Record<StreamKind, boolean>>({
+    eeg: true,
+    optics: true,
+    motion: false,
+  });
+
+  const anySelected = Object.values(selected).some(Boolean);
+  const nothingRecorded = Object.values(counts).every((n) => n === 0);
+
+  const toggle = (kind: StreamKind) => setSelected((prev) => ({ ...prev, [kind]: !prev[kind] }));
+
+  const exportSelected = () => {
+    const tag = timestampTag();
+    (Object.keys(selected) as StreamKind[]).forEach((kind) => {
+      if (!selected[kind]) return;
+      const csv = recorder.buildCsv(kind);
+      if (csv) downloadCsv(`muse-${kind}-${tag}.csv`, csv);
+    });
+  };
+
+  return (
+    <section className="rounded-xl border border-slate-800 bg-slate-900/50 px-4 py-3">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-3">
+        <span className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-slate-400">
+          <Download className="h-4 w-4" /> Raw data export
+        </span>
+        <div className="flex flex-wrap items-center gap-3">
+          {(Object.keys(STREAM_LABELS) as StreamKind[]).map((kind) => (
+            <label key={kind} className="flex cursor-pointer items-center gap-1.5 text-xs text-slate-300">
+              <input
+                type="checkbox"
+                checked={selected[kind]}
+                onChange={() => toggle(kind)}
+                className="h-3.5 w-3.5 accent-sky-500"
+              />
+              {STREAM_LABELS[kind]}
+              <span className="tabular-nums text-slate-500">({counts[kind].toLocaleString()})</span>
+            </label>
+          ))}
+        </div>
+        <span className="text-xs text-slate-500">
+          {streaming
+            ? 'Recording while the stream runs — samples since the stream started.'
+            : connected
+              ? 'Start the stream to begin recording a new session.'
+              : 'Connect and stream to record a session.'}
+        </span>
+        <button
+          onClick={exportSelected}
+          disabled={!anySelected || nothingRecorded}
+          className="ml-auto inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-sky-500 disabled:cursor-not-allowed disabled:bg-slate-700 disabled:text-slate-500"
+        >
+          <Download className="h-4 w-4" /> Export CSV
+        </button>
+      </div>
+      <p className="mt-2 text-xs text-slate-500">
+        Exports one timestamped CSV per selected stream (EEG 256 Hz, optical 64 Hz, motion 52 Hz) with
+        raw, unprocessed values — no ambient subtraction, filtering, or gain applied.
+      </p>
+    </section>
+  );
+}
+
 export default function App() {
   const muse = useMuse();
   const [windowSeconds, setWindowSeconds] = useState(8);
@@ -107,19 +191,6 @@ export default function App() {
           }))
         : [],
     [muse.eegBuffer]
-  );
-
-  const opticsSeries = useMemo(
-    () =>
-      muse.opticsBuffer
-        ? Array.from({ length: muse.opticsBuffer.nChannels }, (_, i) => ({
-            buffer: muse.opticsBuffer!,
-            channel: i,
-            color: OPTICS_COLORS[i % OPTICS_COLORS.length],
-            label: OPTICS_CHANNEL_LABELS_16[i] ?? `O${i + 1}`,
-          }))
-        : [],
-    [muse.opticsBuffer]
   );
 
   const calItems = [
@@ -483,20 +554,53 @@ export default function App() {
               </div>
             </section>
 
-            {/* fNIRS optics — priority */}
+            {/* fNIRS optics — priority: one ambient-corrected chart per sensor group */}
             <section className="rounded-xl border border-slate-800 bg-slate-900/50">
-              <div className="flex items-center gap-2 border-b border-slate-800 px-4 py-2.5">
+              <div className="flex flex-wrap items-center gap-2 border-b border-slate-800 px-4 py-2.5">
                 <span className="text-sm font-semibold">Optical channels (fNIRS)</span>
-                <span className="text-xs text-slate-500">64 Hz · raw counts</span>
+                <span className="text-xs text-slate-500">
+                  64 Hz · ambient subtracted · {OPTICS_DISPLAY_GAIN}x vertical display gain
+                </span>
               </div>
-              <div className="h-72 p-2">
-                <MultiTraceChart
-                  buffers={opticsSeries}
-                  windowSeconds={windowSeconds}
-                  paused={muse.displayPaused}
-                  units="raw optical"
-                />
+              <div className="grid grid-cols-1 gap-3 p-3 lg:grid-cols-2">
+                {OPTICS_GROUPS_16.map((group) => {
+                  const traceFor = (key: 'red' | 'nm730' | 'nm850' | 'ambient', idx: number) => ({
+                    channel: idx,
+                    color: GROUP_TRACE_COLORS[key],
+                    label: key === 'red' ? 'Red 660' : key === 'nm730' ? '730 nm' : key === 'nm850' ? '850 nm' : 'Ambient',
+                  });
+                  return (
+                    <div key={group.key} className="overflow-hidden rounded-lg border border-slate-800 bg-slate-950/60">
+                      <div className="flex items-center gap-2 border-b border-slate-800 px-3 py-1.5">
+                        <span className="text-xs font-semibold">{group.label}</span>
+                        <span className="text-[10px] text-slate-500">
+                          {group.shortLabel} · ~{group.pathLengthCm} cm path
+                        </span>
+                      </div>
+                      <div className="h-56">
+                        <GroupedTraceChart
+                          buffer={muse.correctedOpticsBuffer}
+                          channels={[
+                            traceFor('nm730', group.nm730),
+                            traceFor('nm850', group.nm850),
+                            traceFor('red', group.red),
+                            traceFor('ambient', group.ambient),
+                          ]}
+                          windowSeconds={windowSeconds}
+                          paused={muse.displayPaused}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
+              <p className="px-4 pb-3 text-xs text-slate-500">
+                Each chart shows its position's 660 nm (red), 730 nm and 850 nm lines with that
+                position's ambient sensor subtracted; the grey line is the ambient reference
+                itself. Wavelengths within each chart share one scale so amplitudes compare
+                honestly; the {OPTICS_DISPLAY_GAIN}x gain magnifies the display only — exported raw
+                values are unchanged.
+              </p>
             </section>
 
             {/* EEG */}
@@ -559,6 +663,14 @@ export default function App() {
                 </span>
               </div>
             </section>
+
+            {/* Raw data export */}
+            <RawDataExport
+              recorder={muse.recorder}
+              counts={muse.recorderCounts}
+              connected={connected}
+              streaming={muse.state === 'streaming'}
+            />
           </>
         )}
       </main>
